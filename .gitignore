@@ -1,0 +1,12 @@
+# Visual Studio build outputs
+bin/
+obj/
+.vs/
+*.user
+*.suo
+
+# KSP reference binaries, compiled DLL, and local settings
+*Assembly-CSharp*.dll
+*UnityEngine*.dll
+ProceduralLensFlares.dll
+Settings.cfg
