@@ -11,6 +11,7 @@ Strongly Recommended Mods
 - Deferred (Deferred rendering pipeline)
 - Waterfall + your favorite config (implements HDR engine plumes)
 - Environmental Visual Enhancements + your favorite config (volumetric clouds)
+- Parallax
 
 Compatible Mods
 - Restock
