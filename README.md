@@ -9,11 +9,19 @@ Required Mod Dependencies
 * TUFX + HDR enabled profile
 
 Strongly Recommended Mods
+<<<<<<< HEAD
 
 * Scatterer (allows for HDR sunflare replacer)
 * Deferred (Deferred rendering pipeline)
 * Waterfall + your favorite config (implements HDR engine plumes)
 * Environmental Visual Enhancements + your favorite config (volumetric clouds)
+=======
+- Scatterer (allows for HDR sunflare replacer)
+- Deferred (Deferred rendering pipeline)
+- Waterfall + your favorite config (implements HDR engine plumes)
+- Environmental Visual Enhancements + your favorite config (volumetric clouds)
+- Parallax
+>>>>>>> 810b80b641468360ff2094ed4e6c33a1dfba9d79
 
 Compatible Mods
 
