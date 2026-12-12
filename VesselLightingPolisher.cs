@@ -12,8 +12,17 @@ namespace ProceduralLensFlares
     {
         private ProceduralLensFlareController _controller;
 
-        private float _lastScanTime = -10f;
         private readonly MaterialPropertyBlock _sharedMPB = new MaterialPropertyBlock();
+        private readonly List<int> _pruneIdBuffer = new List<int>(16);
+
+        // Event-driven rescan + capped follow-ups (catches late Waterfall spawns without perpetual polling)
+        private bool _rescanQueued;
+        private int _followUpScansRemaining;
+        private float _nextFollowUpTime = -1f;
+
+        // Cached HDR additive shader for EVA helmet flare upgrade (zero per-scan Shader.Find)
+        private static bool _hdrAdditiveShaderLookedUp;
+        private static Shader _cachedHdrAdditiveShader;
 
         // Cached reflection members (zero per-frame reflection overhead, zero hard DLL dependencies)
         private static bool _reflectionInitialized;
@@ -68,6 +77,7 @@ namespace ProceduralLensFlares
             public bool IsMultiMaterial;
             public bool IsSpriteShader;
             public bool UsesClonedAdditiveMat;
+            public bool UsingClonedMat;
             public Material[] OrigSharedMats;
             public Material[] ClonedSharedMats;
             public Material ClonedMat;
@@ -100,9 +110,32 @@ namespace ProceduralLensFlares
             GameEvents.onVesselLoaded.Add(OnVesselEvent);
             GameEvents.onVesselWasModified.Add(OnVesselEvent);
             GameEvents.onVesselChange.Add(OnVesselEvent);
+            GameEvents.onVesselGoOffRails.Add(OnVesselEvent);
+            GameEvents.onVesselDestroy.Add(OnVesselEvent);
+            GameEvents.onCrewOnEva.Add(OnCrewEvaEvent);
             GameEvents.onPartDie.Add(OnPartDie);
 
-            RescanLoadedVessels();
+            RescanLoadedVessels(true);
+            ScheduleCappedFollowUps();
+        }
+
+        private static Shader GetCachedHdrAdditiveShader()
+        {
+            if (!_hdrAdditiveShaderLookedUp)
+            {
+                _hdrAdditiveShaderLookedUp = true;
+                _cachedHdrAdditiveShader =
+                    Shader.Find("Legacy Shaders/Particles/Additive") ??
+                    Shader.Find("Particles/Additive") ??
+                    Shader.Find("KSP/Particles/Additive");
+            }
+            return _cachedHdrAdditiveShader;
+        }
+
+        private void ScheduleCappedFollowUps()
+        {
+            _followUpScansRemaining = 2;
+            _nextFollowUpTime = Time.unscaledTime + 0.5f;
         }
 
         private static void InitReflectionCache()
@@ -125,12 +158,20 @@ namespace ProceduralLensFlares
 
         private void OnSceneEvent()
         {
-            RescanLoadedVessels();
+            _rescanQueued = true;
+            ScheduleCappedFollowUps();
         }
 
         private void OnVesselEvent(Vessel v)
         {
-            _lastScanTime = -10f; // Trigger immediate rescan on next Update
+            _rescanQueued = true;
+            ScheduleCappedFollowUps();
+        }
+
+        private void OnCrewEvaEvent(GameEvents.FromToAction<Part, Part> data)
+        {
+            _rescanQueued = true;
+            ScheduleCappedFollowUps();
         }
 
         private void OnPartDie(Part p)
@@ -157,9 +198,8 @@ namespace ProceduralLensFlares
             // Overrides are applied continuously in LateUpdate; kept for controller API symmetry.
         }
 
-        public void RescanLoadedVessels()
+        public void RescanLoadedVessels(bool refreshExisting = true)
         {
-            _lastScanTime = Time.unscaledTime;
             PruneDeadHooks();
 
             if (FlightGlobals.VesselsLoaded == null)
@@ -182,7 +222,7 @@ namespace ProceduralLensFlares
                     KerbalEVA eva = part.FindModuleImplementing<KerbalEVA>();
                     if (eva != null)
                     {
-                        RegisterOrRefreshEVAPart(part, eva);
+                        RegisterOrRefreshEVAPart(part, eva, refreshExisting);
                         continue;
                     }
 
@@ -190,7 +230,7 @@ namespace ProceduralLensFlares
                     ModuleLight ml = part.FindModuleImplementing<ModuleLight>();
                     if (ml != null)
                     {
-                        RegisterOrRefreshLightPart(part, ml);
+                        RegisterOrRefreshLightPart(part, ml, refreshExisting);
                     }
                 }
             }
@@ -203,10 +243,21 @@ namespace ProceduralLensFlares
             if (_controller == null)
                 return;
 
-            // Periodic 1.5s scan catches late Waterfall spawns & newly deployed EVA Kerbals
-            if ((Time.unscaledTime - _lastScanTime) > 1.5f)
+            if (_rescanQueued)
             {
-                RescanLoadedVessels();
+                _rescanQueued = false;
+                RescanLoadedVessels(false);
+                return;
+            }
+
+            if (_followUpScansRemaining > 0 && Time.unscaledTime >= _nextFollowUpTime)
+            {
+                _followUpScansRemaining--;
+                RescanLoadedVessels(true);
+                if (_followUpScansRemaining > 0)
+                {
+                    _nextFollowUpTime = Time.unscaledTime + 1.5f;
+                }
             }
         }
 
@@ -221,47 +272,42 @@ namespace ProceduralLensFlares
 
         private void PruneDeadHooks()
         {
-            List<int> deadLights = null;
+            _pruneIdBuffer.Clear();
             foreach (var kv in _lightHooks)
             {
                 if (kv.Value.Part == null || kv.Value.ModuleLight == null)
                 {
-                    if (deadLights == null) deadLights = new List<int>();
-                    deadLights.Add(kv.Key);
+                    _pruneIdBuffer.Add(kv.Key);
                 }
             }
-            if (deadLights != null)
-            {
-                for (int i = 0; i < deadLights.Count; i++)
-                    _lightHooks.Remove(deadLights[i]);
-            }
+            for (int i = 0; i < _pruneIdBuffer.Count; i++)
+                _lightHooks.Remove(_pruneIdBuffer[i]);
 
-            List<int> deadEvas = null;
+            _pruneIdBuffer.Clear();
             foreach (var kv in _evaHooks)
             {
                 if (kv.Value.Part == null || kv.Value.KerbalEVA == null)
                 {
                     RestoreAndDestroyEVAMaterials(kv.Value);
-                    if (deadEvas == null) deadEvas = new List<int>();
-                    deadEvas.Add(kv.Key);
+                    _pruneIdBuffer.Add(kv.Key);
                 }
             }
-            if (deadEvas != null)
-            {
-                for (int i = 0; i < deadEvas.Count; i++)
-                    _evaHooks.Remove(deadEvas[i]);
-            }
+            for (int i = 0; i < _pruneIdBuffer.Count; i++)
+                _evaHooks.Remove(_pruneIdBuffer[i]);
         }
 
         // ---------------------------------------------------------------------
         // 1. LIGHT PARTS & LANDING GEAR REGISTRATION
         // ---------------------------------------------------------------------
 
-        private void RegisterOrRefreshLightPart(Part part, ModuleLight ml)
+        private void RegisterOrRefreshLightPart(Part part, ModuleLight ml, bool refreshExisting)
         {
             int id = part.GetInstanceID();
             LightPartHook hook;
             bool isNew = !_lightHooks.TryGetValue(id, out hook);
+
+            if (!isNew && !refreshExisting)
+                return;
 
             if (isNew)
             {
@@ -674,11 +720,16 @@ namespace ProceduralLensFlares
         // 2. EVA KERBAL HELMET LIGHT REGISTRATION (HEADLAMP FLARES & LENSES ONLY)
         // ---------------------------------------------------------------------
 
-        private void RegisterOrRefreshEVAPart(Part part, KerbalEVA eva)
+        private void RegisterOrRefreshEVAPart(Part part, KerbalEVA eva, bool refreshExisting)
         {
             int id = part.GetInstanceID();
             EVAHelmetHook hook;
-            if (!_evaHooks.TryGetValue(id, out hook))
+            bool isNew = !_evaHooks.TryGetValue(id, out hook);
+
+            if (!isNew && !refreshExisting && hook.SpotLights.Count > 0 && hook.LampMaterials.Count > 0)
+                return;
+
+            if (isNew)
             {
                 hook = new EVAHelmetHook
                 {
@@ -736,10 +787,7 @@ namespace ProceduralLensFlares
                     spotRoots.Add(l.transform);
             }
 
-            Shader hdrAdditiveShader =
-                Shader.Find("Legacy Shaders/Particles/Additive") ??
-                Shader.Find("Particles/Additive") ??
-                Shader.Find("KSP/Particles/Additive");
+            Shader hdrAdditiveShader = GetCachedHdrAdditiveShader();
 
             // 2. Scan dedicated headlamp flare/lens renderers
             Renderer[] allRens = part.GetComponentsInChildren<Renderer>(true);
@@ -856,8 +904,11 @@ namespace ProceduralLensFlares
 
             if (slot.UsesClonedAdditiveMat)
             {
-                if (slot.OrigSharedMats != null)
+                if (slot.OrigSharedMats != null && slot.UsingClonedMat)
+                {
                     slot.Renderer.sharedMaterials = slot.OrigSharedMats;
+                    slot.UsingClonedMat = false;
+                }
             }
             else
             {
@@ -1179,12 +1230,10 @@ namespace ProceduralLensFlares
 
                         if (slot.UsesClonedAdditiveMat && slot.ClonedMat != null && slot.ClonedSharedMats != null)
                         {
-                            Material[] current = slot.Renderer.sharedMaterials;
-                            if (current == null ||
-                                slot.MaterialIndex >= current.Length ||
-                                current[slot.MaterialIndex] != slot.ClonedMat)
+                            if (!slot.UsingClonedMat)
                             {
                                 slot.Renderer.sharedMaterials = slot.ClonedSharedMats;
+                                slot.UsingClonedMat = true;
                             }
 
                             if (slot.Renderer.HasPropertyBlock())
@@ -1407,6 +1456,9 @@ namespace ProceduralLensFlares
             GameEvents.onVesselLoaded.Remove(OnVesselEvent);
             GameEvents.onVesselWasModified.Remove(OnVesselEvent);
             GameEvents.onVesselChange.Remove(OnVesselEvent);
+            GameEvents.onVesselGoOffRails.Remove(OnVesselEvent);
+            GameEvents.onVesselDestroy.Remove(OnVesselEvent);
+            GameEvents.onCrewOnEva.Remove(OnCrewEvaEvent);
             GameEvents.onPartDie.Remove(OnPartDie);
 
             foreach (var kv in _lightHooks)

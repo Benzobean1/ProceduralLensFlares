@@ -49,8 +49,12 @@ namespace ProceduralLensFlares
 
         // Pipeline controls
         public bool EffectEnabled = true;
+        public bool DebugLogging = false;
         public int DebugMode = 0;      // 0 = Normal, 1 = Buffer Only, 2 = HDR Heatmap
-        public int InjectionStage = 0; // 0 = Pre-TUFX (AfterHalo / BeforeImgFX on Map), 1 = BeforeImgFX, 2 = Post-TUFX
+        public int InjectionStage = 0; // 0 = Pre-TUFX (AfterHaloAndLensFlares), 1 = BeforeImgFX, 2 = Post-TUFX
+
+        private bool _lastUseMap = false;
+        private bool _hasSyncedCamera = false;
 
         // Space-Aware Eye Adaptation & HDR Threshold
         public float Threshold = 3.0f;
@@ -159,7 +163,10 @@ namespace ProceduralLensFlares
                 case 1: return CameraEvent.BeforeImageEffects;
                 case 2: return CameraEvent.AfterImageEffects;
                 default:
-                    return isPlanetariumCam ? CameraEvent.BeforeImageEffects : CameraEvent.AfterHaloAndLensFlares;
+                    // AfterHaloAndLensFlares executes after ForwardAlpha (Scatterer sunflare + _sunCmd)
+                    // and strictly before BeforeImageEffects (TUFX 1.1.1 PostProcessLayer) on both
+                    // Flight Camera 00 and ScaledCamera (Map View / Tracking Station).
+                    return CameraEvent.AfterHaloAndLensFlares;
             }
         }
 
@@ -190,6 +197,9 @@ namespace ProceduralLensFlares
 
             GameEvents.onGUIApplicationLauncherReady.Add(OnAppLauncherReady);
             GameEvents.onGUIApplicationLauncherDestroyed.Add(OnAppLauncherDestroyed);
+            GameEvents.OnCameraChange.Add(OnCameraModeChanged);
+            MapView.OnEnterMapView += OnMapViewToggled;
+            MapView.OnExitMapView += OnMapViewToggled;
             if (ApplicationLauncher.Ready)
             {
                 OnAppLauncherReady();
@@ -218,9 +228,27 @@ namespace ProceduralLensFlares
             SyncActiveCameraHook();
         }
 
+        private void OnCameraModeChanged(CameraManager.CameraMode mode)
+        {
+            SyncActiveCameraHook(true);
+            if (_activeHook != null)
+                _activeHook.EnsureBeforeImageEffectsOrder();
+        }
+
+        private void OnMapViewToggled()
+        {
+            SyncActiveCameraHook(true);
+            if (_activeHook != null)
+                _activeHook.EnsureBeforeImageEffectsOrder();
+        }
+
         private void Update()
         {
-            SyncActiveCameraHook();
+            bool useMap = IsUsingPlanetariumCamera;
+            if (!_hasSyncedCamera || useMap != _lastUseMap || _activeHook == null)
+            {
+                SyncActiveCameraHook(false);
+            }
 
             if (Input.GetKey(KeyCode.LeftAlt) && Input.GetKeyDown(KeyCode.F8))
             {
@@ -228,7 +256,7 @@ namespace ProceduralLensFlares
             }
         }
 
-        private void SyncActiveCameraHook()
+        private void SyncActiveCameraHook(bool force = false)
         {
             bool useMap = IsUsingPlanetariumCamera;
 
@@ -261,15 +289,19 @@ namespace ProceduralLensFlares
                 if (_flightHook != null) _flightHook.IsCameraActive = false;
                 _activeHook = _mapHook;
             }
+
+            _lastUseMap = useMap;
+            _hasSyncedCamera = (_activeHook != null);
         }
 
         private static Camera GetPlanetariumCamera()
         {
-            if (PlanetariumCamera.Camera != null)
-                return PlanetariumCamera.Camera;
-
+            // Prefer ScaledCamera.Instance.cam to match TUFX 1.1.1 ApplyProfile() and Scatterer SunFlare directly.
             if (ScaledCamera.Instance != null && ScaledCamera.Instance.cam != null)
                 return ScaledCamera.Instance.cam;
+
+            if (PlanetariumCamera.Camera != null)
+                return PlanetariumCamera.Camera;
 
             return null;
         }
@@ -393,6 +425,7 @@ namespace ProceduralLensFlares
         public void ResetToDefaults(bool showStatus)
         {
             EffectEnabled = true;
+            DebugLogging = false;
             DebugMode = 0;
             InjectionStage = 0;
 
@@ -564,6 +597,7 @@ namespace ProceduralLensFlares
                 ConfigNode cfg = root.AddNode("PROCEDURAL_LENS_FLARES");
 
                 cfg.AddValue("EffectEnabled", EffectEnabled);
+                cfg.AddValue("DebugLogging", DebugLogging);
                 cfg.AddValue("InjectionStage", InjectionStage);
                 cfg.AddValue("MasterIntensity", Fmt(MasterIntensity));
 
@@ -644,7 +678,8 @@ namespace ProceduralLensFlares
                 cfg.AddValue("WindowY", Fmt(_windowRect.y));
 
                 root.Save(SettingsFilePath);
-                Debug.Log("[ProceduralLensFlares] Saved settings to: " + SettingsFilePath);
+                if (DebugLogging)
+                    Debug.Log("[ProceduralLensFlares] Saved settings to: " + SettingsFilePath);
                 SetStatus("Saved Settings.cfg");
             }
             catch (Exception ex)
@@ -675,6 +710,7 @@ namespace ProceduralLensFlares
                     return;
 
                 EffectEnabled = ReadBool(cfg, "EffectEnabled", EffectEnabled);
+                DebugLogging = ReadBool(cfg, "DebugLogging", DebugLogging);
                 InjectionStage = Mathf.Clamp(ReadInt(cfg, "InjectionStage", InjectionStage), 0, 2);
                 MasterIntensity = ReadFloat(cfg, "MasterIntensity", MasterIntensity);
 
@@ -769,7 +805,8 @@ namespace ProceduralLensFlares
                     _vesselPolisher.MarkDirty();
                 }
 
-                Debug.Log("[ProceduralLensFlares] Loaded Settings.cfg");
+                if (DebugLogging)
+                    Debug.Log("[ProceduralLensFlares] Loaded Settings.cfg");
                 if (showStatus)
                     SetStatus("Reloaded Settings.cfg");
             }
@@ -857,7 +894,8 @@ namespace ProceduralLensFlares
                     return false;
                 }
 
-                Debug.Log("[ProceduralLensFlares] v" + ModVersion + " Shader loaded: " + _cachedShader.name);
+                if (DebugLogging)
+                    Debug.Log("[ProceduralLensFlares] v" + ModVersion + " Shader loaded: " + _cachedShader.name);
                 return true;
             }
             catch (Exception ex)
@@ -877,7 +915,7 @@ namespace ProceduralLensFlares
             else if (_activeTab == 2) h = 535;
             else if (_activeTab == 3) h = 580;
             else if (_activeTab == 4) h = 400;
-            else if (_activeTab == 5) h = 490;
+            else if (_activeTab == 5) h = 515;
 
             _windowRect.width = 445;
             _windowRect.height = h;
@@ -1159,6 +1197,7 @@ namespace ProceduralLensFlares
                 GUILayout.Label("-- Pipeline Injection & Visualization --");
                 string[] stages = { "Pre-TUFX", "BeforeImgFX", "Post-TUFX" };
                 InjectionStage = GUILayout.SelectionGrid(InjectionStage, stages, 3);
+                DebugLogging = GUILayout.Toggle(DebugLogging, " Debug Logging (KSP.log)");
 
                 GUILayout.Space(3);
                 string[] modes = { "Normal", "Buffer Only", "HDR Map" };
@@ -1278,6 +1317,9 @@ namespace ProceduralLensFlares
         {
             GameEvents.onGUIApplicationLauncherReady.Remove(OnAppLauncherReady);
             GameEvents.onGUIApplicationLauncherDestroyed.Remove(OnAppLauncherDestroyed);
+            GameEvents.OnCameraChange.Remove(OnCameraModeChanged);
+            MapView.OnEnterMapView -= OnMapViewToggled;
+            MapView.OnExitMapView -= OnMapViewToggled;
             RemoveToolbarButton();
 
             if (_appIcon != null)

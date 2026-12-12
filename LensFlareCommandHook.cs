@@ -6,7 +6,7 @@ using UnityEngine.Rendering;
 namespace ProceduralLensFlares
 {
     // =========================================================================
-    // ProceduralLensFlares v1.0.0 — CommandBuffer Flare & Additive Sun Pipeline
+    // ProceduralLensFlares v1.0.1 — CommandBuffer Flare & Additive Sun Pipeline
     // =========================================================================
     public class LensFlareCommandHook : MonoBehaviour
     {
@@ -298,19 +298,19 @@ namespace ProceduralLensFlares
 
                 _sunMPB.Clear();
 
-                if (!string.IsNullOrEmpty(entry.FlareProp))
-                    _sunMPB.SetTexture(entry.FlareProp, coreTex);
-                if (!string.IsNullOrEmpty(entry.SpikesProp))
-                    _sunMPB.SetTexture(entry.SpikesProp, spikesTex);
+                if (entry.FlarePropId != 0)
+                    _sunMPB.SetTexture(entry.FlarePropId, coreTex);
+                if (entry.SpikesPropId != 0)
+                    _sunMPB.SetTexture(entry.SpikesPropId, spikesTex);
 
                 // Keep ghosts suppressed inside the capture pass; Scatterer renders native ghosts
                 // in its own pass whenever SuppressScattererGhosts is unchecked.
-                if (!string.IsNullOrEmpty(entry.Ghost1Prop))
-                    _sunMPB.SetTexture(entry.Ghost1Prop, clearTex);
-                if (!string.IsNullOrEmpty(entry.Ghost2Prop))
-                    _sunMPB.SetTexture(entry.Ghost2Prop, clearTex);
-                if (!string.IsNullOrEmpty(entry.Ghost3Prop))
-                    _sunMPB.SetTexture(entry.Ghost3Prop, clearTex);
+                if (entry.Ghost1PropId != 0)
+                    _sunMPB.SetTexture(entry.Ghost1PropId, clearTex);
+                if (entry.Ghost2PropId != 0)
+                    _sunMPB.SetTexture(entry.Ghost2PropId, clearTex);
+                if (entry.Ghost3PropId != 0)
+                    _sunMPB.SetTexture(entry.Ghost3PropId, clearTex);
 
                 if (entry.HasFlareColor)
                 {
@@ -495,6 +495,65 @@ namespace ProceduralLensFlares
 
             _camera.AddCommandBuffer(targetEvent, _cmd);
             _isRegistered = true;
+
+            if (targetEvent == CameraEvent.BeforeImageEffects)
+            {
+                EnsureBeforeImageEffectsOrder();
+            }
+        }
+
+        /// <summary>
+        /// When registered on CameraEvent.BeforeImageEffects (Debug Stage 1), ensures our CommandBuffer
+        /// runs strictly ahead of TUFX's PostProcessLayer ("Post-processing") so HDR values are sampled
+        /// before TUFX tonemapping / Color Grading. Called only on rebuild or camera/map transitions.
+        /// </summary>
+        public void EnsureBeforeImageEffectsOrder()
+        {
+            if (!_isRegistered || _registeredEvent != CameraEvent.BeforeImageEffects || _camera == null || _cmd == null)
+                return;
+
+            CommandBuffer[] existing = _camera.GetCommandBuffers(CameraEvent.BeforeImageEffects);
+            if (existing == null || existing.Length <= 1)
+                return;
+
+            int ourIdx = -1;
+            int tufxIdx = -1;
+            for (int i = 0; i < existing.Length; i++)
+            {
+                CommandBuffer cb = existing[i];
+                if (cb == null) continue;
+                if (cb == _cmd)
+                {
+                    ourIdx = i;
+                }
+                else if (tufxIdx < 0 && !string.IsNullOrEmpty(cb.name) &&
+                         cb.name.IndexOf("Post-processing", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    tufxIdx = i;
+                }
+            }
+
+            if (ourIdx < 0 || tufxIdx < 0 || ourIdx < tufxIdx)
+                return;
+
+            for (int i = tufxIdx; i < existing.Length; i++)
+            {
+                if (existing[i] != null)
+                    _camera.RemoveCommandBuffer(CameraEvent.BeforeImageEffects, existing[i]);
+            }
+
+            _camera.AddCommandBuffer(CameraEvent.BeforeImageEffects, _cmd);
+            for (int i = tufxIdx; i < existing.Length; i++)
+            {
+                CommandBuffer cb = existing[i];
+                if (cb != null && cb != _cmd)
+                    _camera.AddCommandBuffer(CameraEvent.BeforeImageEffects, cb);
+            }
+
+            if (_controller != null && _controller.DebugLogging)
+            {
+                Debug.Log("[ProceduralLensFlares] Reordered '" + _cmd.name + "' ahead of TUFX Post-processing on " + _camera.name);
+            }
         }
 
         private void OnDisable()

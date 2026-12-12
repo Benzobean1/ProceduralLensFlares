@@ -17,11 +17,11 @@ namespace ProceduralLensFlares
         {
             public Material Mat;
             public Mesh ScreenMesh;
-            public string FlareProp;
-            public string SpikesProp;
-            public string Ghost1Prop;
-            public string Ghost2Prop;
-            public string Ghost3Prop;
+            public int FlarePropId;
+            public int SpikesPropId;
+            public int Ghost1PropId;
+            public int Ghost2PropId;
+            public int Ghost3PropId;
             public bool HasFlareColor;
             public Vector4 OrigFlareColor;
         }
@@ -36,11 +36,41 @@ namespace ProceduralLensFlares
         private static Texture2D _clearTex;
         private static Mesh _fallbackFullscreenQuad;
 
-        // Cached reflection members on Scatterer.SunFlare (zero per-frame lookup)
+        // Cached reflection members on Scatterer (resolved once via AssemblyLoader, zero per-frame lookup)
+        private static bool _scattererReflectionInit;
+        private static bool _scattererAvailable;
+        private static PropertyInfo _piScattererInstance;
+        private static FieldInfo _fiScattererInstance;
+        private static FieldInfo _fiScattererSunflareManager;
+        private static FieldInfo _fiSFM_SunFlares;
+
         private static Type _cachedSunFlareType;
+        private static FieldInfo _fiSF_SunglareMaterial;
         private static FieldInfo _fiSF_FlareRendering;
         private static FieldInfo _fiSF_ScreenMesh;
         private static FieldInfo _fiSF_SunflareGameObject;
+        private static FieldInfo _fiSF_SyntaxVersion;
+        private static FieldInfo _fiSF_SettingsV1;
+        private static FieldInfo _fiSF_SettingsV2;
+        private static FieldInfo _fiSF_TexturesDictionary;
+
+        private static FieldInfo _fiV1_AssetPath;
+        private static FieldInfo _fiV1_FlareColor;
+        private static FieldInfo _fiV2_FlareColor;
+        private static FieldInfo _fiV2_Flares;
+        private static FieldInfo _fiV2_Ghosts;
+        private static FieldInfo _fiFlareItem_Texture;
+        private static FieldInfo _fiGhostItem_Texture;
+
+        private static readonly int ID_MainTex = Shader.PropertyToID("_MainTex");
+        private static readonly int ID_EmissiveColor = Shader.PropertyToID("_EmissiveColor");
+        private static readonly int ID_TintColor = Shader.PropertyToID("_TintColor");
+        private static readonly int ID_Color = Shader.PropertyToID("_Color");
+        private static readonly int ID_FlareColor = Shader.PropertyToID("flareColor");
+
+        private const int MaxSunCatchupAttempts = 12;
+        private const int MaxOrigLookupAttempts = 3;
+        private const float MaxSiteScanAltitudeMeters = 60000f;
 
         private class SharpenedAtlasEntry
         {
@@ -54,16 +84,29 @@ namespace ProceduralLensFlares
         }
 
         private readonly Dictionary<int, SharpenedAtlasEntry> _sharpenedAtlases = new Dictionary<int, SharpenedAtlasEntry>();
+        private readonly List<int> _pruneIdBuffer = new List<int>(16);
 
         private bool _sunDirty = true;
         private bool _sunTexDirty = true;
         private bool _kscDirty = true;
         private bool _kscTexDirty = true;
-        private float _sceneStartTime = 0f;
-        private float _lastScanTime = -10f;
-        private float _lastTrackingSunScanTime = -10f;
+        private int _kscConfigVersion = 1;
+        private bool _lastUseAdditiveSun;
+
+        private int _sunCatchupAttempts = 0;
+        private bool _sunCatchupComplete = false;
+        private float _lastSunCatchupTime = -10f;
+        private float _lastSunCountCheckTime = -10f;
+        private int _lastKnownScattererDictCount = -1;
+
+        private bool _siteScanPendingAfterFlightReady = false;
+        private float _siteScanDelayedAt = -1f;
+        private Vector3 _lastSiteScanPos = Vector3.zero;
+        private bool _hasCompletedSiteScan = false;
+
         private float _lastSunApplyTime = -10f;
         private float _lastSunTexRebuildTime = -10f;
+        private float _lastKscUpdateTime = -10f;
 
         private int _lastBuiltSpikeCount = -1;
         private float _lastBuiltSpikeLen = -1f;
@@ -87,12 +130,20 @@ namespace ProceduralLensFlares
             public int LastDictCount;
             public string AssetPathFilter;
             public bool WasOverridden;
+            public int OrigLookupAttempts;
+            public bool OrigDataResolved;
 
             public string SpikesProp;
             public string FlareProp;
             public string Ghost1Prop;
             public string Ghost2Prop;
             public string Ghost3Prop;
+
+            public int SpikesPropId;
+            public int FlarePropId;
+            public int Ghost1PropId;
+            public int Ghost2PropId;
+            public int Ghost3PropId;
 
             public Texture OrigSpikes;
             public Texture OrigFlare;
@@ -139,6 +190,15 @@ namespace ProceduralLensFlares
 
             public GameObject ReplacementBulb;
             public Material ReplacementMat;
+
+            // Cached state to avoid per-frame sharedMaterials reads and redundant GPU/MPB writes
+            public bool UsingClonedMats;
+            public bool HasAppliedState;
+            public bool LastAppliedEnable;
+            public bool LastAppliedReplaceFlares;
+            public bool LastAppliedHierarchyActive;
+            public float LastAppliedNightFactor = -1f;
+            public int LastAppliedConfigVersion = -1;
         }
 
         private readonly Dictionary<int, ScattererMatHook> _sunHooks = new Dictionary<int, ScattererMatHook>();
@@ -196,40 +256,226 @@ namespace ProceduralLensFlares
             return _fallbackFullscreenQuad;
         }
 
+        private static void EnsureScattererReflection()
+        {
+            if (_scattererReflectionInit)
+                return;
+            _scattererReflectionInit = true;
+
+            if (AssemblyLoader.loadedAssemblies == null)
+                return;
+
+            Assembly scattererAsm = null;
+            for (int i = 0; i < AssemblyLoader.loadedAssemblies.Count; i++)
+            {
+                var loaded = AssemblyLoader.loadedAssemblies[i];
+                if (loaded != null && loaded.assembly != null && loaded.name != null &&
+                    loaded.name.Equals("Scatterer", StringComparison.OrdinalIgnoreCase))
+                {
+                    scattererAsm = loaded.assembly;
+                    break;
+                }
+            }
+
+            if (scattererAsm == null)
+                return;
+
+            const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            const BindingFlags statFlags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+            Type mainType = scattererAsm.GetType("Scatterer.Scatterer");
+            if (mainType == null)
+                return;
+
+            _piScattererInstance = mainType.GetProperty("Instance", statFlags);
+            _fiScattererInstance = mainType.GetField("instance", statFlags);
+            _fiScattererSunflareManager = mainType.GetField("sunflareManager", instFlags);
+
+            if (_fiScattererSunflareManager != null)
+            {
+                Type sfmType = _fiScattererSunflareManager.FieldType;
+                _fiSFM_SunFlares = sfmType.GetField("scattererSunFlares", instFlags);
+                if (_fiSFM_SunFlares == null)
+                {
+                    FieldInfo[] sfmFields = sfmType.GetFields(instFlags);
+                    for (int i = 0; i < sfmFields.Length; i++)
+                    {
+                        if (typeof(IDictionary).IsAssignableFrom(sfmFields[i].FieldType))
+                        {
+                            _fiSFM_SunFlares = sfmFields[i];
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Type sfType = scattererAsm.GetType("Scatterer.SunFlare");
+            if (sfType != null)
+            {
+                EnsureSunFlareReflection(sfType);
+            }
+
+            _scattererAvailable =
+                (_piScattererInstance != null || _fiScattererInstance != null) &&
+                _fiScattererSunflareManager != null &&
+                _fiSFM_SunFlares != null;
+        }
+
         private static void EnsureSunFlareReflection(Type t)
         {
             if (t == null || _cachedSunFlareType == t)
                 return;
 
             _cachedSunFlareType = t;
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            _fiSF_FlareRendering = t.GetField("flareRendering", flags);
-            _fiSF_ScreenMesh = t.GetField("screenMesh", flags);
-            _fiSF_SunflareGameObject = t.GetField("sunflareGameObject", flags);
+            const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            const BindingFlags allFlags = instFlags | BindingFlags.Static;
+
+            _fiSF_SunglareMaterial = t.GetField("sunglareMaterial", instFlags);
+            _fiSF_FlareRendering = t.GetField("flareRendering", instFlags);
+            _fiSF_ScreenMesh = t.GetField("screenMesh", instFlags);
+            _fiSF_SunflareGameObject = t.GetField("sunflareGameObject", instFlags);
+            _fiSF_SyntaxVersion = t.GetField("syntaxVersion", instFlags);
+            _fiSF_SettingsV1 = t.GetField("settingsV1", instFlags);
+            _fiSF_SettingsV2 = t.GetField("settingsV2", instFlags);
+            _fiSF_TexturesDictionary = t.GetField("texturesDictionary", allFlags);
+
+            if (_fiSF_SunglareMaterial == null || _fiSF_TexturesDictionary == null)
+            {
+                FieldInfo[] fields = t.GetFields(allFlags);
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    FieldInfo fi = fields[i];
+                    if (_fiSF_SunglareMaterial == null && !fi.IsStatic && fi.FieldType == typeof(Material) &&
+                        fi.Name.IndexOf("extinction", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        _fiSF_SunglareMaterial = fi;
+                    }
+                    else if (_fiSF_TexturesDictionary == null && typeof(IDictionary).IsAssignableFrom(fi.FieldType))
+                    {
+                        _fiSF_TexturesDictionary = fi;
+                    }
+                }
+            }
+
+            if (_fiSF_SettingsV1 != null)
+            {
+                Type v1Type = _fiSF_SettingsV1.FieldType;
+                _fiV1_AssetPath = v1Type.GetField("assetPath", instFlags);
+                _fiV1_FlareColor = v1Type.GetField("flareColor", instFlags);
+            }
+
+            if (_fiSF_SettingsV2 != null)
+            {
+                Type v2Type = _fiSF_SettingsV2.FieldType;
+                _fiV2_FlareColor = v2Type.GetField("flareColor", instFlags);
+                _fiV2_Flares = v2Type.GetField("flares", instFlags);
+                _fiV2_Ghosts = v2Type.GetField("ghosts", instFlags);
+
+                if (_fiV2_Flares != null && _fiV2_Flares.FieldType.IsGenericType)
+                {
+                    Type[] args = _fiV2_Flares.FieldType.GetGenericArguments();
+                    if (args.Length == 1)
+                        _fiFlareItem_Texture = args[0].GetField("texture", instFlags);
+                }
+
+                if (_fiV2_Ghosts != null && _fiV2_Ghosts.FieldType.IsGenericType)
+                {
+                    Type[] args = _fiV2_Ghosts.FieldType.GetGenericArguments();
+                    if (args.Length == 1)
+                        _fiGhostItem_Texture = args[0].GetField("texture", instFlags);
+                }
+            }
+        }
+
+        private static IDictionary GetScattererSunFlaresDictionary()
+        {
+            EnsureScattererReflection();
+            if (!_scattererAvailable)
+                return null;
+
+            try
+            {
+                object inst = (_piScattererInstance != null)
+                    ? _piScattererInstance.GetValue(null, null)
+                    : _fiScattererInstance.GetValue(null);
+                if (inst == null)
+                    return null;
+
+                object mgr = _fiScattererSunflareManager.GetValue(inst);
+                if (mgr == null)
+                    return null;
+
+                return _fiSFM_SunFlares.GetValue(mgr) as IDictionary;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         public void Initialize(ProceduralLensFlareController controller)
         {
             _controller = controller;
-            _sceneStartTime = Time.unscaledTime;
+            _sunCatchupAttempts = 0;
+            _sunCatchupComplete = false;
+            _lastSunCatchupTime = -10f;
+            _lastSunCountCheckTime = Time.unscaledTime;
+            _lastKnownScattererDictCount = -1;
+            _hasCompletedSiteScan = false;
+            _siteScanPendingAfterFlightReady = false;
+            _siteScanDelayedAt = -1f;
 
+            EnsureScattererReflection();
             EnsureClearTexture();
             RebuildSunTextures();
 
             GameEvents.onFlightReady.Add(OnFlightSceneEvent);
             GameEvents.onVesselChange.Add(OnVesselChanged);
-            RescanScene();
+            GameEvents.onDominantBodyChange.Add(OnDominantBodyChanged);
+            RescanScene(false);
         }
 
         private void OnFlightSceneEvent()
         {
-            _sceneStartTime = Time.unscaledTime;
-            RescanScene();
+            _sunCatchupAttempts = 0;
+            _sunCatchupComplete = false;
+            _lastSunCatchupTime = -10f;
+            RescanScene(false);
+
+            if (HighLogic.LoadedScene == GameScenes.FLIGHT && _kscHooks.Count == 0 && IsNearHomeLaunchArea())
+            {
+                _siteScanPendingAfterFlightReady = true;
+                _siteScanDelayedAt = Time.unscaledTime + 1.0f;
+            }
         }
 
         private void OnVesselChanged(Vessel v)
         {
-            RescanScene();
+            ScanScattererSunflares();
+            ScanScaledSpaceSun();
+            if (HighLogic.LoadedScene == GameScenes.FLIGHT && ShouldScanSiteLightsOnEvent())
+            {
+                ScanSiteLights(false);
+                RecountHooks();
+                _kscDirty = true;
+                _kscTexDirty = true;
+                _kscConfigVersion++;
+            }
+            _sunDirty = true;
+            ApplyScattererOverrides();
+            ApplyScaledSunSuppression();
+        }
+
+        private void OnDominantBodyChanged(GameEvents.FromToAction<CelestialBody, CelestialBody> data)
+        {
+            if (HighLogic.LoadedScene == GameScenes.FLIGHT && ShouldScanSiteLightsOnEvent())
+            {
+                ScanSiteLights(false);
+                RecountHooks();
+                _kscDirty = true;
+                _kscTexDirty = true;
+                _kscConfigVersion++;
+            }
         }
 
         public void MarkDirty(bool sunDirty, bool kscDirty, bool kscTexDirty = false, bool sunTexDirty = true)
@@ -244,32 +490,37 @@ namespace ProceduralLensFlares
             if (kscDirty)
             {
                 _kscDirty = true;
+                _kscConfigVersion++;
             }
 
             if (kscTexDirty)
             {
                 _kscTexDirty = true;
+                _kscConfigVersion++;
             }
         }
 
-        public void RescanScene()
+        public void RescanScene(bool forceSiteScan = true)
         {
-            _lastScanTime = Time.unscaledTime;
-            _lastTrackingSunScanTime = _lastScanTime;
+            _lastSunCountCheckTime = Time.unscaledTime;
             ScanScattererSunflares();
             ScanScaledSpaceSun();
-            if (HighLogic.LoadedScene == GameScenes.FLIGHT)
-                ScanSiteLights();
+            if (HighLogic.LoadedScene == GameScenes.FLIGHT && (forceSiteScan || IsNearHomeLaunchArea()))
+            {
+                ScanSiteLights(forceSiteScan);
+            }
             RecountHooks();
             _sunDirty = true;
             _kscDirty = true;
             _kscTexDirty = true;
+            _kscConfigVersion++;
             ApplyScattererOverrides();
             ApplyScaledSunSuppression();
-            if (HighLogic.LoadedScene == GameScenes.FLIGHT)
+            if (HighLogic.LoadedScene == GameScenes.FLIGHT && _kscHooks.Count > 0)
             {
                 RebuildAllSharpenedAtlases();
-                ApplyKSCOverrides();
+                ApplyKSCOverrides(true);
+                _kscDirty = false;
             }
         }
 
@@ -280,43 +531,67 @@ namespace ProceduralLensFlares
 
             float now = Time.unscaledTime;
 
-            // Lightweight Tracking Station-only sunflare catchup (0.25s) until Scatterer spawns its SunFlare
-            if (HighLogic.LoadedScene == GameScenes.TRACKSTATION &&
+            // Capped startup catchup while Scatterer's SunflareManager coroutine initializes
+            if (!_sunCatchupComplete &&
                 _controller.OverrideScattererSunflare &&
-                _sunHooks.Count == 0 &&
-                (now - _sceneStartTime) < 6.0f &&
-                (now - _lastTrackingSunScanTime) >= 0.25f)
+                _scattererAvailable &&
+                (now - _lastSunCatchupTime) >= 0.5f)
             {
-                _lastTrackingSunScanTime = now;
+                _lastSunCatchupTime = now;
+                _sunCatchupAttempts++;
+
                 int prevSun = _sunHooks.Count;
                 ScanScattererSunflares();
                 ScanScaledSpaceSun();
+
                 if (_sunHooks.Count != prevSun)
                 {
                     _sunDirty = true;
                     ApplyScattererOverrides();
                     ApplyScaledSunSuppression();
                 }
+
+                // Latch complete once we have hooked Scatterer sunflare(s) and confirmed count stability,
+                // or once we hit the retry cap.
+                if ((_sunHooks.Count > 0 && _sunCatchupAttempts >= 2) ||
+                    _sunCatchupAttempts >= MaxSunCatchupAttempts)
+                {
+                    _sunCatchupComplete = true;
+                }
+            }
+            else if (_sunCatchupComplete &&
+                     _scattererAvailable &&
+                     _controller.OverrideScattererSunflare &&
+                     (now - _lastSunCountCheckTime) >= 5.0f)
+            {
+                // Zero-allocation O(1) dictionary count check in case Scatterer reloads sunflares later
+                _lastSunCountCheckTime = now;
+                IDictionary dict = GetScattererSunFlaresDictionary();
+                int curCount = (dict != null) ? dict.Count : 0;
+                if (curCount != _lastKnownScattererDictCount || (curCount > 0 && _sunHooks.Count == 0))
+                {
+                    ScanScattererSunflares();
+                    ScanScaledSpaceSun();
+                    _sunDirty = true;
+                    ApplyScattererOverrides();
+                    ApplyScaledSunSuppression();
+                }
             }
 
-            // Standard 2.5s scene scan (zero startup lag in Flight)
-            if ((now - _lastScanTime) > 2.5f)
+            // One-shot delayed KSC site scan after onFlightReady if PQSCity finished activating slightly late
+            if (_siteScanPendingAfterFlightReady && now >= _siteScanDelayedAt)
             {
-                _lastScanTime = now;
-                int prevSun = _sunHooks.Count;
-                int prevKsc = _kscHooks.Count;
-
-                ScanScattererSunflares();
-                ScanScaledSpaceSun();
-                if (HighLogic.LoadedScene == GameScenes.FLIGHT)
-                    ScanSiteLights();
-                RecountHooks();
-
-                if (_sunHooks.Count != prevSun) _sunDirty = true;
-                if (_kscHooks.Count != prevKsc)
+                _siteScanPendingAfterFlightReady = false;
+                if (HighLogic.LoadedScene == GameScenes.FLIGHT && _kscHooks.Count == 0 && IsNearHomeLaunchArea())
                 {
-                    _kscDirty = true;
-                    _kscTexDirty = true;
+                    ScanSiteLights(false);
+                    RecountHooks();
+                    if (_kscHooks.Count > 0)
+                    {
+                        _kscDirty = true;
+                        _kscTexDirty = true;
+                        _kscConfigVersion++;
+                    }
                 }
             }
 
@@ -329,15 +604,24 @@ namespace ProceduralLensFlares
                 _sunDirty = true;
             }
 
-            if (_kscTexDirty && _controller.OverhaulKSCLights && HighLogic.LoadedScene == GameScenes.FLIGHT)
+            if (_kscTexDirty && _controller.OverhaulKSCLights && HighLogic.LoadedScene == GameScenes.FLIGHT && _kscHooks.Count > 0)
             {
                 RebuildAllSharpenedAtlases();
                 _kscTexDirty = false;
                 _kscDirty = true;
+                _kscConfigVersion++;
             }
 
-            float sunInterval = _sunDirty ? 0.06f : 0.50f;
-            if ((now - _lastSunApplyTime) >= sunInterval)
+            bool curAdditiveSun = _controller.HasTUFX && _controller.IsActiveCameraHDR;
+            if (curAdditiveSun != _lastUseAdditiveSun)
+            {
+                _lastUseAdditiveSun = curAdditiveSun;
+                _sunDirty = true;
+            }
+
+            // Apply Scatterer overrides immediately when dirty, or at a gentle 1.0s keepalive when hooked
+            float sunInterval = _sunDirty ? 0.06f : 1.0f;
+            if (_sunHooks.Count > 0 && (now - _lastSunApplyTime) >= sunInterval)
             {
                 _lastSunApplyTime = now;
                 ApplyScattererOverrides();
@@ -350,12 +634,21 @@ namespace ProceduralLensFlares
             if (_controller == null)
                 return;
 
-            ApplyScaledSunSuppression();
-
-            if (HighLogic.LoadedScene == GameScenes.FLIGHT && (_controller.OverhaulKSCLights || _kscDirty))
+            if (_scaledSunHooks.Count > 0)
             {
-                ApplyKSCOverrides();
-                _kscDirty = false;
+                ApplyScaledSunSuppression();
+            }
+
+            if (HighLogic.LoadedScene == GameScenes.FLIGHT && _kscHooks.Count > 0)
+            {
+                float now = Time.unscaledTime;
+                float interval = (TimeWarp.CurrentRate > 1.05f) ? 0.10f : 0.25f;
+                if (_kscDirty || (_controller.OverhaulKSCLights && (now - _lastKscUpdateTime) >= interval))
+                {
+                    _lastKscUpdateTime = now;
+                    ApplyKSCOverrides(_kscDirty);
+                    _kscDirty = false;
+                }
             }
         }
 
@@ -414,11 +707,11 @@ namespace ProceduralLensFlares
                 {
                     Mat = h.Mat,
                     ScreenMesh = mesh,
-                    FlareProp = h.FlareProp,
-                    SpikesProp = h.SpikesProp,
-                    Ghost1Prop = h.Ghost1Prop,
-                    Ghost2Prop = h.Ghost2Prop,
-                    Ghost3Prop = h.Ghost3Prop,
+                    FlarePropId = h.FlarePropId,
+                    SpikesPropId = h.SpikesPropId,
+                    Ghost1PropId = h.Ghost1PropId,
+                    Ghost2PropId = h.Ghost2PropId,
+                    Ghost3PropId = h.Ghost3PropId,
                     HasFlareColor = h.HasFlareColor,
                     OrigFlareColor = h.OrigFlareColor
                 });
@@ -815,86 +1108,68 @@ namespace ProceduralLensFlares
 
         private void ScanScattererSunflares()
         {
-            List<int> dead = null;
+            _pruneIdBuffer.Clear();
             foreach (var kv in _sunHooks)
             {
-                if (kv.Value.Mat == null)
+                if (kv.Value.Mat == null || kv.Value.OwnerComponent == null)
                 {
-                    if (dead == null) dead = new List<int>();
-                    dead.Add(kv.Key);
+                    _pruneIdBuffer.Add(kv.Key);
                 }
             }
-            if (dead != null)
+            for (int i = 0; i < _pruneIdBuffer.Count; i++)
             {
-                for (int i = 0; i < dead.Count; i++)
-                    _sunHooks.Remove(dead[i]);
+                _sunHooks.Remove(_pruneIdBuffer[i]);
             }
 
-            MonoBehaviour[] behaviours = FindObjectsOfType<MonoBehaviour>();
-            for (int i = 0; i < behaviours.Length; i++)
+            IDictionary sunFlareDict = GetScattererSunFlaresDictionary();
+            if (sunFlareDict == null)
             {
-                MonoBehaviour mb = behaviours[i];
-                if (mb == null) continue;
+                _lastKnownScattererDictCount = 0;
+                return;
+            }
 
-                Type t = mb.GetType();
-                if (t.Name.IndexOf("SunFlare", StringComparison.OrdinalIgnoreCase) < 0)
+            _lastKnownScattererDictCount = sunFlareDict.Count;
+            if (sunFlareDict.Count == 0)
+                return;
+
+            foreach (DictionaryEntry de in sunFlareDict)
+            {
+                MonoBehaviour sf = de.Value as MonoBehaviour;
+                if (sf == null)
                     continue;
 
-                EnsureSunFlareReflection(t);
+                EnsureSunFlareReflection(sf.GetType());
+                if (_fiSF_SunglareMaterial == null)
+                    continue;
 
                 try
                 {
-                    FieldInfo[] fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                    for (int f = 0; f < fields.Length; f++)
+                    Material m = _fiSF_SunglareMaterial.GetValue(sf) as Material;
+                    if (m != null && m.shader != null &&
+                        (m.shader.name ?? "").IndexOf("extinction", StringComparison.OrdinalIgnoreCase) < 0)
                     {
-                        if (fields[f].FieldType == typeof(Material))
-                        {
-                            Material m = fields[f].GetValue(mb) as Material;
-                            if (m != null && m.shader != null &&
-                                (m.shader.name ?? "").IndexOf("extinction", StringComparison.OrdinalIgnoreCase) < 0)
-                            {
-                                RegisterScattererMaterial(m, mb);
-                            }
-                        }
+                        RegisterScattererMaterial(m, sf);
                     }
                 }
                 catch
                 {
                 }
             }
-
-            Material[] allMats = Resources.FindObjectsOfTypeAll<Material>();
-            for (int i = 0; i < allMats.Length; i++)
-            {
-                Material m = allMats[i];
-                if (m == null || m.shader == null)
-                    continue;
-
-                string sName = m.shader.name ?? "";
-                if (sName.IndexOf("scatterer", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    sName.IndexOf("sunflare", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    sName.IndexOf("extinction", StringComparison.OrdinalIgnoreCase) < 0)
-                {
-                    RegisterScattererMaterial(m, null);
-                }
-            }
         }
 
         private void ScanScaledSpaceSun()
         {
-            List<int> dead = null;
+            _pruneIdBuffer.Clear();
             foreach (var kv in _scaledSunHooks)
             {
                 if (kv.Value.Renderer == null)
                 {
-                    if (dead == null) dead = new List<int>();
-                    dead.Add(kv.Key);
+                    _pruneIdBuffer.Add(kv.Key);
                 }
             }
-            if (dead != null)
+            for (int i = 0; i < _pruneIdBuffer.Count; i++)
             {
-                for (int i = 0; i < dead.Count; i++)
-                    _scaledSunHooks.Remove(dead[i]);
+                _scaledSunHooks.Remove(_pruneIdBuffer[i]);
             }
 
             if (Planetarium.fetch == null || Planetarium.fetch.Sun == null)
@@ -951,7 +1226,10 @@ namespace ProceduralLensFlares
                     existing.OwnerComponent = ownerComp;
                     existing.ScreenMesh = ResolveScreenMesh(ownerComp);
                 }
-                PopulateOriginalDataFromOwner(existing);
+                if (!existing.OrigDataResolved && existing.OrigLookupAttempts < MaxOrigLookupAttempts)
+                {
+                    PopulateOriginalDataFromOwner(existing);
+                }
                 return;
             }
 
@@ -960,6 +1238,10 @@ namespace ProceduralLensFlares
             if (string.IsNullOrEmpty(spikesProp) && string.IsNullOrEmpty(flareProp))
                 return;
 
+            string g1 = FindProp(m, "sunGhost1", "_SunGhost1");
+            string g2 = FindProp(m, "sunGhost2", "_SunGhost2");
+            string g3 = FindProp(m, "sunGhost3", "_SunGhost3");
+
             ScattererMatHook hook = new ScattererMatHook
             {
                 Mat = m,
@@ -967,16 +1249,21 @@ namespace ProceduralLensFlares
                 ScreenMesh = ResolveScreenMesh(ownerComp),
                 SpikesProp = spikesProp,
                 FlareProp = flareProp,
-                Ghost1Prop = FindProp(m, "sunGhost1", "_SunGhost1"),
-                Ghost2Prop = FindProp(m, "sunGhost2", "_SunGhost2"),
-                Ghost3Prop = FindProp(m, "sunGhost3", "_SunGhost3"),
+                Ghost1Prop = g1,
+                Ghost2Prop = g2,
+                Ghost3Prop = g3,
+                SpikesPropId = !string.IsNullOrEmpty(spikesProp) ? Shader.PropertyToID(spikesProp) : 0,
+                FlarePropId = !string.IsNullOrEmpty(flareProp) ? Shader.PropertyToID(flareProp) : 0,
+                Ghost1PropId = !string.IsNullOrEmpty(g1) ? Shader.PropertyToID(g1) : 0,
+                Ghost2PropId = !string.IsNullOrEmpty(g2) ? Shader.PropertyToID(g2) : 0,
+                Ghost3PropId = !string.IsNullOrEmpty(g3) ? Shader.PropertyToID(g3) : 0,
                 HasFlareSettings = m.HasProperty("flareSettings"),
                 HasSpikesSettings = m.HasProperty("spikesSettings")
             };
 
-            if (m.HasProperty("flareColor"))
+            if (m.HasProperty(ID_FlareColor))
             {
-                Vector4 v = m.GetVector("flareColor");
+                Vector4 v = m.GetVector(ID_FlareColor);
                 if (v.sqrMagnitude > 0.0001f)
                 {
                     hook.HasFlareColor = true;
@@ -987,46 +1274,51 @@ namespace ProceduralLensFlares
             PopulateOriginalDataFromOwner(hook);
 
             _sunHooks[id] = hook;
+            if (_controller != null && _controller.DebugLogging)
+            {
+                Debug.Log("[ProceduralLensFlares] Hooked Scatterer SunFlare material '" + m.name + "' (syntax v" + hook.DetectedSyntaxVersion + ")");
+            }
         }
 
         private void PopulateOriginalDataFromOwner(ScattererMatHook h)
         {
-            if (h == null || h.OwnerComponent == null)
+            if (h == null || h.OwnerComponent == null || h.OrigDataResolved)
                 return;
+
+            h.OrigLookupAttempts++;
 
             try
             {
-                const BindingFlags allFlags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-                Type t = h.OwnerComponent.GetType();
+                EnsureSunFlareReflection(h.OwnerComponent.GetType());
 
                 IDictionary texDict = null;
-                FieldInfo[] fields = t.GetFields(allFlags);
-                for (int f = 0; f < fields.Length; f++)
+                if (_fiSF_TexturesDictionary != null)
                 {
-                    FieldInfo fi = fields[f];
-                    if (fi.Name.IndexOf("texturesDictionary", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        typeof(IDictionary).IsAssignableFrom(fi.FieldType))
+                    object val = _fiSF_TexturesDictionary.IsStatic
+                        ? _fiSF_TexturesDictionary.GetValue(null)
+                        : _fiSF_TexturesDictionary.GetValue(h.OwnerComponent);
+                    IDictionary d = val as IDictionary;
+                    if (d != null && d.Count > 0)
                     {
-                        object val = fi.IsStatic ? fi.GetValue(null) : fi.GetValue(h.OwnerComponent);
-                        IDictionary d = val as IDictionary;
-                        if (d != null && d.Count > 0)
-                        {
-                            texDict = d;
-                            h.LastDictCount = d.Count;
-                            break;
-                        }
+                        texDict = d;
+                        h.LastDictCount = d.Count;
                     }
                 }
 
-                object svObj = GetMemberValue(h.OwnerComponent, "syntaxVersion");
-                int syntaxVer = (svObj is int) ? (int)svObj : 0;
+                int syntaxVer = 0;
+                if (_fiSF_SyntaxVersion != null)
+                {
+                    object svObj = _fiSF_SyntaxVersion.GetValue(h.OwnerComponent);
+                    if (svObj is int) syntaxVer = (int)svObj;
+                }
                 h.DetectedSyntaxVersion = syntaxVer;
 
-                object settingsV2 = GetMemberValue(h.OwnerComponent, "settingsV2");
+                object settingsV2 = (_fiSF_SettingsV2 != null) ? _fiSF_SettingsV2.GetValue(h.OwnerComponent) : null;
                 if (settingsV2 != null && (syntaxVer == 2 || syntaxVer == 0))
                 {
                     Vector4 v2Color;
-                    if (!h.HasFlareColor && TryReadVector4(GetMemberValue(settingsV2, "flareColor"), out v2Color))
+                    if (!h.HasFlareColor && _fiV2_FlareColor != null &&
+                        TryReadVector4(_fiV2_FlareColor.GetValue(settingsV2), out v2Color))
                     {
                         h.HasFlareColor = true;
                         h.OrigFlareColor = v2Color;
@@ -1034,37 +1326,40 @@ namespace ProceduralLensFlares
 
                     if (texDict != null)
                     {
-                        IList flares = GetMemberValue(settingsV2, "flares") as IList;
-                        if (flares != null)
+                        IList flares = (_fiV2_Flares != null) ? (_fiV2_Flares.GetValue(settingsV2) as IList) : null;
+                        if (flares != null && _fiFlareItem_Texture != null)
                         {
                             if (flares.Count > 0 && h.OrigFlare == null)
-                                h.OrigFlare = FindTextureByPathSuffix(texDict, GetMemberValue(flares[0], "texture") as string);
+                                h.OrigFlare = FindTextureByPathSuffix(texDict, _fiFlareItem_Texture.GetValue(flares[0]) as string);
                             if (flares.Count > 1 && h.OrigSpikes == null)
-                                h.OrigSpikes = FindTextureByPathSuffix(texDict, GetMemberValue(flares[1], "texture") as string);
+                                h.OrigSpikes = FindTextureByPathSuffix(texDict, _fiFlareItem_Texture.GetValue(flares[1]) as string);
                         }
 
-                        IList ghosts = GetMemberValue(settingsV2, "ghosts") as IList;
-                        if (ghosts != null)
+                        IList ghosts = (_fiV2_Ghosts != null) ? (_fiV2_Ghosts.GetValue(settingsV2) as IList) : null;
+                        if (ghosts != null && _fiGhostItem_Texture != null)
                         {
                             if (ghosts.Count > 0 && h.OrigGhost1 == null)
-                                h.OrigGhost1 = FindTextureByPathSuffix(texDict, GetMemberValue(ghosts[0], "texture") as string);
+                                h.OrigGhost1 = FindTextureByPathSuffix(texDict, _fiGhostItem_Texture.GetValue(ghosts[0]) as string);
                             if (ghosts.Count > 1 && h.OrigGhost2 == null)
-                                h.OrigGhost2 = FindTextureByPathSuffix(texDict, GetMemberValue(ghosts[1], "texture") as string);
+                                h.OrigGhost2 = FindTextureByPathSuffix(texDict, _fiGhostItem_Texture.GetValue(ghosts[1]) as string);
                             if (ghosts.Count > 2 && h.OrigGhost3 == null)
-                                h.OrigGhost3 = FindTextureByPathSuffix(texDict, GetMemberValue(ghosts[2], "texture") as string);
+                                h.OrigGhost3 = FindTextureByPathSuffix(texDict, _fiGhostItem_Texture.GetValue(ghosts[2]) as string);
                         }
                     }
                 }
 
-                object settingsV1 = GetMemberValue(h.OwnerComponent, "settingsV1");
+                object settingsV1 = (_fiSF_SettingsV1 != null) ? _fiSF_SettingsV1.GetValue(h.OwnerComponent) : null;
                 if (settingsV1 != null && (syntaxVer == 1 || (h.OrigFlare == null && h.OrigSpikes == null)))
                 {
-                    string assetPath = NormalizeSlashes(GetMemberValue(settingsV1, "assetPath") as string);
+                    string assetPath = (_fiV1_AssetPath != null)
+                        ? NormalizeSlashes(_fiV1_AssetPath.GetValue(settingsV1) as string)
+                        : null;
                     if (!string.IsNullOrEmpty(assetPath))
                         h.AssetPathFilter = assetPath;
 
                     Vector4 v1Color;
-                    if (!h.HasFlareColor && TryReadVector4(GetMemberValue(settingsV1, "flareColor"), out v1Color))
+                    if (!h.HasFlareColor && _fiV1_FlareColor != null &&
+                        TryReadVector4(_fiV1_FlareColor.GetValue(settingsV1), out v1Color))
                     {
                         h.HasFlareColor = true;
                         h.OrigFlareColor = v1Color;
@@ -1086,26 +1381,20 @@ namespace ProceduralLensFlares
                     if (h.OrigFlare == null && h.OrigSpikes == null && !string.IsNullOrEmpty(h.AssetPathFilter))
                         AssignTexturesFromDictionaryByKeyword(h, texDict, null);
                 }
+
+                // Latch resolved once texturesDictionary was inspected and either textures were found
+                // or we reached the capped retry count (prevents endless reflection on single-texture stars).
+                if ((texDict != null && (h.OrigFlare != null || h.OrigSpikes != null)) ||
+                    h.OrigLookupAttempts >= MaxOrigLookupAttempts)
+                {
+                    h.OrigDataResolved = true;
+                }
             }
             catch
             {
+                if (h.OrigLookupAttempts >= MaxOrigLookupAttempts)
+                    h.OrigDataResolved = true;
             }
-        }
-
-        private static object GetMemberValue(object target, string memberName)
-        {
-            if (target == null || string.IsNullOrEmpty(memberName))
-                return null;
-
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            Type t = target.GetType();
-            FieldInfo fi = t.GetField(memberName, flags);
-            if (fi != null) return fi.GetValue(target);
-
-            PropertyInfo pi = t.GetProperty(memberName, flags);
-            if (pi != null && pi.CanRead) return pi.GetValue(target, null);
-
-            return null;
         }
 
         private static bool TryReadVector4(object obj, out Vector4 result)
@@ -1235,7 +1524,7 @@ namespace ProceduralLensFlares
                 if (h.Mat == null)
                     continue;
 
-                if (h.OrigFlare == null || h.OrigSpikes == null)
+                if (!h.OrigDataResolved && h.OrigLookupAttempts < MaxOrigLookupAttempts)
                     PopulateOriginalDataFromOwner(h);
 
                 if (enabledOverride)
@@ -1246,22 +1535,22 @@ namespace ProceduralLensFlares
                     Texture coreBind = useAdditivePass ? (Texture)clearTex : (Texture)_sunCoreTex;
                     Texture spikesBind = useAdditivePass ? (Texture)clearTex : (Texture)_sunSpikesTex;
 
-                    if (!string.IsNullOrEmpty(h.SpikesProp) && spikesBind != null)
-                        h.Mat.SetTexture(h.SpikesProp, spikesBind);
+                    if (h.SpikesPropId != 0 && spikesBind != null)
+                        h.Mat.SetTexture(h.SpikesPropId, spikesBind);
 
-                    if (!string.IsNullOrEmpty(h.FlareProp) && coreBind != null)
-                        h.Mat.SetTexture(h.FlareProp, coreBind);
+                    if (h.FlarePropId != 0 && coreBind != null)
+                        h.Mat.SetTexture(h.FlarePropId, coreBind);
 
-                    if (!string.IsNullOrEmpty(h.Ghost1Prop))
-                        h.Mat.SetTexture(h.Ghost1Prop, (suppressGhosts || h.OrigGhost1 == null) ? (Texture)clearTex : h.OrigGhost1);
-                    if (!string.IsNullOrEmpty(h.Ghost2Prop))
-                        h.Mat.SetTexture(h.Ghost2Prop, (suppressGhosts || h.OrigGhost2 == null) ? (Texture)clearTex : h.OrigGhost2);
-                    if (!string.IsNullOrEmpty(h.Ghost3Prop))
-                        h.Mat.SetTexture(h.Ghost3Prop, (suppressGhosts || h.OrigGhost3 == null) ? (Texture)clearTex : h.OrigGhost3);
+                    if (h.Ghost1PropId != 0)
+                        h.Mat.SetTexture(h.Ghost1PropId, (suppressGhosts || h.OrigGhost1 == null) ? (Texture)clearTex : h.OrigGhost1);
+                    if (h.Ghost2PropId != 0)
+                        h.Mat.SetTexture(h.Ghost2PropId, (suppressGhosts || h.OrigGhost2 == null) ? (Texture)clearTex : h.OrigGhost2);
+                    if (h.Ghost3PropId != 0)
+                        h.Mat.SetTexture(h.Ghost3PropId, (suppressGhosts || h.OrigGhost3 == null) ? (Texture)clearTex : h.OrigGhost3);
 
                     if (!useAdditivePass && h.HasFlareColor)
                     {
-                        h.Mat.SetVector("flareColor", new Vector4(1.0f, 1.0f, 1.0f, h.OrigFlareColor.w));
+                        h.Mat.SetVector(ID_FlareColor, new Vector4(1.0f, 1.0f, 1.0f, h.OrigFlareColor.w));
                     }
 
                     h.WasOverridden = true;
@@ -1280,42 +1569,76 @@ namespace ProceduralLensFlares
 
             Texture2D clearTex = EnsureClearTexture();
 
-            if (!string.IsNullOrEmpty(h.SpikesProp))
-                h.Mat.SetTexture(h.SpikesProp, h.OrigSpikes != null ? h.OrigSpikes : (Texture)clearTex);
-            if (!string.IsNullOrEmpty(h.FlareProp))
-                h.Mat.SetTexture(h.FlareProp, h.OrigFlare != null ? h.OrigFlare : (Texture)clearTex);
+            if (h.SpikesPropId != 0)
+                h.Mat.SetTexture(h.SpikesPropId, h.OrigSpikes != null ? h.OrigSpikes : (Texture)clearTex);
+            if (h.FlarePropId != 0)
+                h.Mat.SetTexture(h.FlarePropId, h.OrigFlare != null ? h.OrigFlare : (Texture)clearTex);
 
-            if (!string.IsNullOrEmpty(h.Ghost1Prop))
-                h.Mat.SetTexture(h.Ghost1Prop, h.OrigGhost1 != null ? h.OrigGhost1 : (Texture)clearTex);
-            if (!string.IsNullOrEmpty(h.Ghost2Prop))
-                h.Mat.SetTexture(h.Ghost2Prop, h.OrigGhost2 != null ? h.OrigGhost2 : (Texture)clearTex);
-            if (!string.IsNullOrEmpty(h.Ghost3Prop))
-                h.Mat.SetTexture(h.Ghost3Prop, h.OrigGhost3 != null ? h.OrigGhost3 : (Texture)clearTex);
+            if (h.Ghost1PropId != 0)
+                h.Mat.SetTexture(h.Ghost1PropId, h.OrigGhost1 != null ? h.OrigGhost1 : (Texture)clearTex);
+            if (h.Ghost2PropId != 0)
+                h.Mat.SetTexture(h.Ghost2PropId, h.OrigGhost2 != null ? h.OrigGhost2 : (Texture)clearTex);
+            if (h.Ghost3PropId != 0)
+                h.Mat.SetTexture(h.Ghost3PropId, h.OrigGhost3 != null ? h.OrigGhost3 : (Texture)clearTex);
 
             if (h.HasFlareColor)
-                h.Mat.SetVector("flareColor", h.OrigFlareColor);
+                h.Mat.SetVector(ID_FlareColor, h.OrigFlareColor);
         }
 
-        private void ScanSiteLights()
+        private bool IsNearHomeLaunchArea()
         {
-            List<int> dead = null;
+            CelestialBody home = FlightGlobals.GetHomeBody();
+            if (home == null)
+                return SpaceCenter.Instance != null;
+
+            Vessel active = FlightGlobals.ActiveVessel;
+            if (active == null)
+                return FlightGlobals.currentMainBody == null || FlightGlobals.currentMainBody == home;
+
+            return active.mainBody == home && active.altitude < MaxSiteScanAltitudeMeters;
+        }
+
+        private bool ShouldScanSiteLightsOnEvent()
+        {
+            if (!IsNearHomeLaunchArea())
+                return false;
+
+            if (!_hasCompletedSiteScan || _kscHooks.Count == 0)
+                return true;
+
+            if (FlightGlobals.ActiveVessel != null &&
+                Vector3.Distance(FlightGlobals.ActiveVessel.transform.position, _lastSiteScanPos) > 5000f)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private void ScanSiteLights(bool forceAllSites)
+        {
+            _pruneIdBuffer.Clear();
             foreach (var kv in _kscHooks)
             {
                 if (kv.Value.Renderer == null)
                 {
                     if (kv.Value.ReplacementBulb != null) Destroy(kv.Value.ReplacementBulb);
                     if (kv.Value.ReplacementMat != null) Destroy(kv.Value.ReplacementMat);
-                    if (dead == null) dead = new List<int>();
-                    dead.Add(kv.Key);
+                    _pruneIdBuffer.Add(kv.Key);
                 }
             }
-            if (dead != null)
+            for (int i = 0; i < _pruneIdBuffer.Count; i++)
             {
-                for (int i = 0; i < dead.Count; i++)
-                    _kscHooks.Remove(dead[i]);
+                _kscHooks.Remove(_pruneIdBuffer[i]);
             }
 
-            List<Transform> siteRoots = CollectSiteRoots();
+            if (!forceAllSites && !IsNearHomeLaunchArea())
+                return;
+
+            List<Transform> siteRoots = CollectSiteRoots(forceAllSites);
+            if (siteRoots.Count == 0)
+                return;
+
             HashSet<int> visitedRenderers = new HashSet<int>();
 
             for (int r = 0; r < siteRoots.Count; r++)
@@ -1334,9 +1657,13 @@ namespace ProceduralLensFlares
                     TryRegisterSiteRenderer(ren);
                 }
             }
+
+            _hasCompletedSiteScan = true;
+            if (FlightGlobals.ActiveVessel != null)
+                _lastSiteScanPos = FlightGlobals.ActiveVessel.transform.position;
         }
 
-        private List<Transform> CollectSiteRoots()
+        private List<Transform> CollectSiteRoots(bool forceAllSites)
         {
             List<Transform> roots = new List<Transform>();
             HashSet<int> seenIds = new HashSet<int>();
@@ -1365,7 +1692,7 @@ namespace ProceduralLensFlares
             {
                 if (cities[i] == null) continue;
                 Transform tr = cities[i].transform;
-                if (ShouldIncludeSiteTransform(tr, cities[i].name, kscCenter, hasKscCenter, vesselPos, hasVesselPos))
+                if (ShouldIncludeSiteTransform(tr, cities[i].name, kscCenter, hasKscCenter, vesselPos, hasVesselPos, forceAllSites))
                 {
                     if (seenIds.Add(tr.GetInstanceID()))
                         roots.Add(tr);
@@ -1377,7 +1704,7 @@ namespace ProceduralLensFlares
             {
                 if (cities2[i] == null) continue;
                 Transform tr = cities2[i].transform;
-                if (ShouldIncludeSiteTransform(tr, cities2[i].name, kscCenter, hasKscCenter, vesselPos, hasVesselPos))
+                if (ShouldIncludeSiteTransform(tr, cities2[i].name, kscCenter, hasKscCenter, vesselPos, hasVesselPos, forceAllSites))
                 {
                     if (seenIds.Add(tr.GetInstanceID()))
                         roots.Add(tr);
@@ -1406,13 +1733,17 @@ namespace ProceduralLensFlares
             Vector3 kscCenter,
             bool hasKscCenter,
             Vector3 vesselPos,
-            bool hasVesselPos)
+            bool hasVesselPos,
+            bool forceAllSites)
         {
             if (hasKscCenter && Vector3.Distance(tr.position, kscCenter) < 5000f)
                 return true;
 
             if (hasVesselPos && Vector3.Distance(tr.position, vesselPos) < 15000f)
                 return true;
+
+            if (!forceAllSites)
+                return false;
 
             return ContainsAny(
                 siteName ?? "",
@@ -1699,12 +2030,13 @@ namespace ProceduralLensFlares
             return 1.0f - GlslSmoothStep(-0.04f, 0.025f, sunDot);
         }
 
-        private void ApplyKSCOverrides()
+        private void ApplyKSCOverrides(bool forceRefresh)
         {
             bool enable = _controller != null && _controller.OverhaulKSCLights;
             bool replaceFlares = _controller != null && _controller.ReplaceKSCBeaconFlares;
             Color beaconBase = _controller.KSCBeaconColor;
             Texture2D clearTex = EnsureClearTexture();
+            int cfgVer = _kscConfigVersion;
 
             foreach (var kv in _kscHooks)
             {
@@ -1714,7 +2046,15 @@ namespace ProceduralLensFlares
 
                 if (!enable)
                 {
-                    RestoreKSCHook(h);
+                    if (!h.HasAppliedState || h.LastAppliedEnable || forceRefresh)
+                    {
+                        RestoreKSCHook(h);
+                        h.HasAppliedState = true;
+                        h.LastAppliedEnable = false;
+                        h.LastAppliedReplaceFlares = replaceFlares;
+                        h.LastAppliedConfigVersion = cfgVer;
+                        h.LastAppliedNightFactor = -1f;
+                    }
                     continue;
                 }
 
@@ -1723,10 +2063,34 @@ namespace ProceduralLensFlares
                     bool desiredEnabled = replaceFlares ? false : h.OrigRendererEnabled;
                     if (h.Renderer.enabled != desiredEnabled)
                         h.Renderer.enabled = desiredEnabled;
+                    h.HasAppliedState = true;
+                    h.LastAppliedEnable = true;
+                    h.LastAppliedReplaceFlares = replaceFlares;
+                    h.LastAppliedConfigVersion = cfgVer;
                     continue;
                 }
 
                 float nightFactor = ComputeLocalNightFactor(h.Renderer.transform.position);
+                bool hierarchyActive = h.Renderer.gameObject.activeInHierarchy;
+
+                if (!forceRefresh &&
+                    h.HasAppliedState &&
+                    h.LastAppliedEnable == enable &&
+                    h.LastAppliedReplaceFlares == replaceFlares &&
+                    h.LastAppliedConfigVersion == cfgVer &&
+                    h.LastAppliedHierarchyActive == hierarchyActive &&
+                    Mathf.Abs(nightFactor - h.LastAppliedNightFactor) < 0.002f)
+                {
+                    continue;
+                }
+
+                h.HasAppliedState = true;
+                h.LastAppliedEnable = enable;
+                h.LastAppliedReplaceFlares = replaceFlares;
+                h.LastAppliedConfigVersion = cfgVer;
+                h.LastAppliedHierarchyActive = hierarchyActive;
+                h.LastAppliedNightFactor = nightFactor;
+
                 bool isNight = nightFactor > 0.005f;
 
                 if (h.Role == KSCLightRole.KSCBeaconFlare)
@@ -1738,7 +2102,7 @@ namespace ProceduralLensFlares
 
                         if (h.ReplacementBulb != null && h.ReplacementMat != null)
                         {
-                            bool bulbOn = isNight && h.Renderer.gameObject.activeInHierarchy;
+                            bool bulbOn = isNight && hierarchyActive;
                             if (h.ReplacementBulb.activeSelf != bulbOn)
                             {
                                 h.ReplacementBulb.SetActive(bulbOn);
@@ -1766,8 +2130,7 @@ namespace ProceduralLensFlares
                         if (h.ReplacementBulb != null && h.ReplacementBulb.activeSelf)
                             h.ReplacementBulb.SetActive(false);
 
-                        if (h.OrigSharedMats != null)
-                            h.Renderer.sharedMaterials = h.OrigSharedMats;
+                        EnsureOrigMaterialsAssigned(h);
                     }
                     continue;
                 }
@@ -1902,33 +2265,27 @@ namespace ProceduralLensFlares
         private static void SetBulbColor(Material mat, Color hdrCol)
         {
             if (mat == null) return;
-            if (mat.HasProperty("_EmissiveColor")) mat.SetColor("_EmissiveColor", hdrCol);
-            else if (mat.HasProperty("_TintColor")) mat.SetColor("_TintColor", hdrCol);
-            else if (mat.HasProperty("_Color")) mat.SetColor("_Color", hdrCol);
+            if (mat.HasProperty(ID_EmissiveColor)) mat.SetColor(ID_EmissiveColor, hdrCol);
+            else if (mat.HasProperty(ID_TintColor)) mat.SetColor(ID_TintColor, hdrCol);
+            else if (mat.HasProperty(ID_Color)) mat.SetColor(ID_Color, hdrCol);
         }
 
         private static void EnsureClonedMaterialsAssigned(KSCLightHook h)
         {
-            if (h.Renderer == null || h.ClonedMats == null || h.ClonedMats.Length == 0)
+            if (h.Renderer == null || h.ClonedMats == null || h.ClonedMats.Length == 0 || h.UsingClonedMats)
                 return;
 
-            Material[] current = h.Renderer.sharedMaterials;
-            if (current == null || current.Length != h.ClonedMats.Length || current[0] != h.ClonedMats[0])
-            {
-                h.Renderer.sharedMaterials = h.ClonedMats;
-            }
+            h.Renderer.sharedMaterials = h.ClonedMats;
+            h.UsingClonedMats = true;
         }
 
         private static void EnsureOrigMaterialsAssigned(KSCLightHook h)
         {
-            if (h.Renderer == null || h.OrigSharedMats == null || h.OrigSharedMats.Length == 0)
+            if (h.Renderer == null || h.OrigSharedMats == null || h.OrigSharedMats.Length == 0 || !h.UsingClonedMats)
                 return;
 
-            Material[] current = h.Renderer.sharedMaterials;
-            if (current == null || current.Length != h.OrigSharedMats.Length || current[0] != h.OrigSharedMats[0])
-            {
-                h.Renderer.sharedMaterials = h.OrigSharedMats;
-            }
+            h.Renderer.sharedMaterials = h.OrigSharedMats;
+            h.UsingClonedMats = false;
         }
 
         private void SyncMaterialPropertyBlock(Renderer ren, Color col, bool isSpriteShader)
@@ -1939,11 +2296,11 @@ namespace ProceduralLensFlares
             ren.GetPropertyBlock(_sharedMPB);
             if (!isSpriteShader)
             {
-                _sharedMPB.SetColor("_EmissiveColor", col);
+                _sharedMPB.SetColor(ID_EmissiveColor, col);
             }
             else
             {
-                _sharedMPB.SetColor("_TintColor", col);
+                _sharedMPB.SetColor(ID_TintColor, col);
             }
             ren.SetPropertyBlock(_sharedMPB);
         }
@@ -1954,8 +2311,8 @@ namespace ProceduralLensFlares
                 return;
 
             ren.GetPropertyBlock(_sharedMPB);
-            _sharedMPB.SetColor("_TintColor", tintCol);
-            _sharedMPB.SetColor("_EmissiveColor", emissiveCol);
+            _sharedMPB.SetColor(ID_TintColor, tintCol);
+            _sharedMPB.SetColor(ID_EmissiveColor, emissiveCol);
             ren.SetPropertyBlock(_sharedMPB);
         }
 
@@ -1963,16 +2320,16 @@ namespace ProceduralLensFlares
         {
             if (cm == null) return;
 
-            if (!isSpriteShader && cm.HasProperty("_EmissiveColor"))
+            if (!isSpriteShader && cm.HasProperty(ID_EmissiveColor))
             {
-                cm.SetColor("_EmissiveColor", target);
+                cm.SetColor(ID_EmissiveColor, target);
                 return;
             }
 
             bool setAny = false;
-            if (cm.HasProperty("_TintColor")) { cm.SetColor("_TintColor", target); setAny = true; }
-            if (cm.HasProperty("_EmissiveColor")) { cm.SetColor("_EmissiveColor", target); setAny = true; }
-            if (cm.HasProperty("_Color") && (!setAny || isSpriteShader)) { cm.SetColor("_Color", target); }
+            if (cm.HasProperty(ID_TintColor)) { cm.SetColor(ID_TintColor, target); setAny = true; }
+            if (cm.HasProperty(ID_EmissiveColor)) { cm.SetColor(ID_EmissiveColor, target); setAny = true; }
+            if (cm.HasProperty(ID_Color) && (!setAny || isSpriteShader)) { cm.SetColor(ID_Color, target); }
         }
 
         private static void RestoreKSCHook(KSCLightHook h)
@@ -1993,9 +2350,10 @@ namespace ProceduralLensFlares
                 }
             }
 
-            if (h.OrigSharedMats != null)
+            if (h.OrigSharedMats != null && h.UsingClonedMats)
             {
                 h.Renderer.sharedMaterials = h.OrigSharedMats;
+                h.UsingClonedMats = false;
             }
         }
 
@@ -2052,14 +2410,14 @@ namespace ProceduralLensFlares
 
         private static Texture SafeGetMainTexture(Material m)
         {
-            if (m != null && m.HasProperty("_MainTex"))
+            if (m != null && m.HasProperty(ID_MainTex))
                 return m.mainTexture;
             return null;
         }
 
         private static void SafeSetMainTexture(Material m, Texture tex)
         {
-            if (m != null && m.HasProperty("_MainTex") && m.mainTexture != tex)
+            if (m != null && m.HasProperty(ID_MainTex) && m.mainTexture != tex)
                 m.mainTexture = tex;
         }
 
@@ -2110,6 +2468,7 @@ namespace ProceduralLensFlares
         {
             GameEvents.onFlightReady.Remove(OnFlightSceneEvent);
             GameEvents.onVesselChange.Remove(OnVesselChanged);
+            GameEvents.onDominantBodyChange.Remove(OnDominantBodyChanged);
 
             foreach (var kv in _sunHooks)
                 RestoreScattererHook(kv.Value);
