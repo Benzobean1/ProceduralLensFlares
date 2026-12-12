@@ -1,6 +1,6 @@
 Procedural Lens Flares - Real-time HDR lens flare shaders for Kerbal Space Program
 
-v1.0.1 \[public testing release fix 1]
+v1.0.1 [public testing release fix 1]
 
 
 
@@ -9,7 +9,6 @@ Required Mod Dependencies
 * TUFX + HDR enabled profile
 
 Strongly Recommended Mods
-<<<<<<< HEAD
 
 * Scatterer (allows for HDR sunflare replacer)
 * Deferred (Deferred rendering pipeline)
@@ -21,7 +20,6 @@ Strongly Recommended Mods
 - Waterfall + your favorite config (implements HDR engine plumes)
 - Environmental Visual Enhancements + your favorite config (volumetric clouds)
 - Parallax
->>>>>>> 810b80b641468360ff2094ed4e6c33a1dfba9d79
 
 Compatible Mods
 
